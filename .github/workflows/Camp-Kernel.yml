@@ -628,22 +628,20 @@ jobs:
               vt = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vt
 
           vdso_pattern = re.compile(
-              r'(\b\w+\[[^\]]+\]\.basetime\[CLOCK_BOOTTIME\]\.tv_sec\s*\+\s*vdso_ts\[i\]\.tv_sec\s*;)'
+              r'(/\* CLOCK_BOOTTIME \*/.*?vdso_ts->sec\s*=[^;]+;)',
+              re.DOTALL
           )
           vt, vcount = vdso_pattern.subn(
-              lambda m: m.group(1)[:-1] + " + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);",
+              r'\1\n\tif (uptime_offset_sec > 0)\n\t\tvdso_ts->sec += uptime_offset_sec;',
               vt,
               count=1
           )
-          if vcount == 0:
-              for line in vt.splitlines():
-                  if "CLOCK_BOOTTIME" in line:
-                      print("DEBUG vsyscall:", line)
-              raise AssertionError("CLOCK_BOOTTIME target lines not found in kernel/time/vsyscall.c")
+          assert vcount > 0, "CLOCK_BOOTTIME target lines not found in kernel/time/vsyscall.c"
 
           vsys.write_text(vt)
           print("Successfully patched basetime[CLOCK_BOOTTIME] in kernel/time/vsyscall.c")
           PY
+
 
 
       - name: Add NoMount built-in VFS metamodule support (maxsteeel/nomount)
