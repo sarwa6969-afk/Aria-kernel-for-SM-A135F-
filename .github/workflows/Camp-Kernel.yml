@@ -604,24 +604,24 @@ jobs:
           if "extern s64 uptime_offset_sec;" not in text:
               text = text.replace(inc_anchor, inc_anchor + "\n\nextern s64 uptime_offset_sec;\n", 1)
 
-          sys_anchor = "err = kc->clock_get(which_clock, &kernel_tp);"
-          sys_patch = """err = kc->clock_get(which_clock, &kernel_tp);
-          \tif (!err && which_clock == CLOCK_BOOTTIME && uptime_offset_sec > 0)
-          \t\tkernel_tp.tv_sec += uptime_offset_sec;"""
-          assert sys_anchor in text, "SYSCALL clock_gettime anchor not found"
-          text = text.replace(sys_anchor, sys_patch, 1)
+          pattern = re.compile(
+              r'(err\s*=\s*kc->clock_get(?:_timespec)?\s*\(\s*which_clock\s*,\s*&(kernel_tp|ts)\s*\)\s*;)'
+          )
 
-          compat_anchor = "err = kc->clock_get(which_clock, &ts);"
-          compat_patch = """err = kc->clock_get(which_clock, &ts);
-          \tif (!err && which_clock == CLOCK_BOOTTIME && uptime_offset_sec > 0)
-          \t\tts.tv_sec += uptime_offset_sec;"""
-          if compat_anchor in text:
-              text = text.replace(compat_anchor, compat_patch, 1)
+          def add_offset(match):
+              call_line = match.group(1)
+              var_name = match.group(2)
+              return (
+                  f"{call_line}\n"
+                  f"\tif (!err && which_clock == CLOCK_BOOTTIME && uptime_offset_sec > 0)\n"
+                  f"\t\t{var_name}.tv_sec += uptime_offset_sec;"
+              )
 
-          pt.write_text(text)
-          print("Patched SYSCALL clock_gettime in kernel/time/posix-timers.c")
+          new_text, count = pattern.subn(add_offset, text)
+          assert count > 0, "No clock_get call found in kernel/time/posix-timers.c"
+          pt.write_text(new_text)
+          print(f"Patched {count} clock_get call(s) in kernel/time/posix-timers.c")
 
-          # 2. Patch Generic vDSO basetime[CLOCK_BOOTTIME] in kernel/time/vsyscall.c
           vsys = Path("kernel/time/vsyscall.c")
           vt = vsys.read_text()
           if "extern s64 uptime_offset_sec;" not in vt:
