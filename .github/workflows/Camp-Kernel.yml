@@ -627,13 +627,24 @@ jobs:
           if "extern s64 uptime_offset_sec;" not in vt:
               vt = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vt
 
-          target = "vdso_ts[i].tv_sec = avdata[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME].tv_sec + vdso_ts[i].tv_sec;"
-          replacement = "vdso_ts[i].tv_sec = avdata[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME].tv_sec + vdso_ts[i].tv_sec + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);"
-          assert target in vt, "CLOCK_BOOTTIME target lines not found in kernel/time/vsyscall.c"
-          vt = vt.replace(target, replacement, 1)
+          vdso_pattern = re.compile(
+              r'(\b\w+\[[^\]]+\]\.basetime\[CLOCK_BOOTTIME\]\.tv_sec\s*\+\s*vdso_ts\[i\]\.tv_sec\s*;)'
+          )
+          vt, vcount = vdso_pattern.subn(
+              lambda m: m.group(1)[:-1] + " + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);",
+              vt,
+              count=1
+          )
+          if vcount == 0:
+              for line in vt.splitlines():
+                  if "CLOCK_BOOTTIME" in line:
+                      print("DEBUG vsyscall:", line)
+              raise AssertionError("CLOCK_BOOTTIME target lines not found in kernel/time/vsyscall.c")
+
           vsys.write_text(vt)
           print("Successfully patched basetime[CLOCK_BOOTTIME] in kernel/time/vsyscall.c")
           PY
+
 
       - name: Add NoMount built-in VFS metamodule support (maxsteeel/nomount)
         id: nomount
