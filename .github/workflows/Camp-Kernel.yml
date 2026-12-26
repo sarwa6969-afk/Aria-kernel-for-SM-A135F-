@@ -706,33 +706,33 @@ jobs:
           pt.write_text(text)
           print("Patched SYSCALL clock_gettime in kernel/time/posix-timers.c")
 
-          import glob
-          patched_vdso = 0
+          vsys = Path("kernel/time/vsyscall.c")
+          vt = vsys.read_text()
+          if "extern s64 uptime_offset_sec;" not in vt:
+              vt = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vt
+          # Pola A: Pointer vdso_ts = &vdata[...].basetime[CLOCK_BOOTTIME]; diikuti vdso_ts->sec = ...;
           vdso_pattern = re.compile(
-              r"(case\s+CLOCK_BOOTTIME\s*:.*?(?:vdso_ts|ts)->sec\s*\+=\s*[^;]+;)",
+              r"(basetime\[CLOCK_BOOTTIME\]\s*;[^\n]*\n[^\n]*vdso_ts->sec\s*\+?=[^;]+;)",
               re.DOTALL
           )
-          for vfile in ["kernel/time/vsyscall.c"] + glob.glob("arch/arm64/kernel/vdso/*.c"):
-              vp = Path(vfile)
-              if not vp.exists():
-                  continue
-              vt = vp.read_text()
-              if "CLOCK_BOOTTIME" in vt:
-                  print(f"=== Found CLOCK_BOOTTIME in {vfile} ===")
-                  for m in re.finditer(r"case\s+CLOCK_BOOTTIME\s*:.*?(?:break|return)", vt, re.DOTALL):
-                      print(m.group(0))
-              vt_new, vcount = vdso_pattern.subn(
+          vt, vcount = vdso_pattern.subn(
+              r"\1\n\tif (uptime_offset_sec > 0)\n\t\tvdso_ts->sec += uptime_offset_sec;",
+              vt
+          )
+          if vcount == 0:
+              # Pola B (Fallback Build #5): case CLOCK_BOOTTIME:
+              vdso_pattern2 = re.compile(
+                  r"(case\s+CLOCK_BOOTTIME\s*:.*?vdso_ts->sec\s*\+=\s*[^;]+;)",
+                  re.DOTALL
+              )
+              vt, vcount = vdso_pattern2.subn(
                   r"\1\n\t\tif (uptime_offset_sec > 0)\n\t\t\tvdso_ts->sec += uptime_offset_sec;",
                   vt,
                   count=1
               )
-              if vcount > 0:
-                  if "extern s64 uptime_offset_sec;" not in vt_new:
-                      vt_new = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vt_new
-                  vp.write_text(vt_new)
-                  patched_vdso += vcount
-                  print(f"Successfully patched CLOCK_BOOTTIME in {vfile}")
-          assert patched_vdso > 0, "CLOCK_BOOTTIME target lines not found! Check printed block above."
+          assert vcount > 0, "CLOCK_BOOTTIME target lines not found in kernel/time/vsyscall.c"
+          vsys.write_text(vt)
+          print(f"Successfully patched CLOCK_BOOTTIME in kernel/time/vsyscall.c ({vcount} hits)")
           PY
 
       - name: Backport path_umount (KernelSU official guide, "Umount modules")
