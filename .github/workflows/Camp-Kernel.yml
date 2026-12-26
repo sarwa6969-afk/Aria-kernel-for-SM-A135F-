@@ -155,7 +155,7 @@ env:
   NOMOUNT_ENABLE: ${{ github.event.inputs.nomount_enable || 'true' }}
   NOMOUNT_REPO: Bouteillepleine/NoMount-Suite
   NOMOUNT_REF: v1.3.222
-  UPTIME_SPOOF: 'false'
+  UPTIME_SPOOF: 'true'
   CPU_GOVERNOR: ${{ github.event.inputs.cpu_governor || 'schedutil' }}
   PHYSWIZZ_CONFIG: ${{ github.event.inputs.physwizz_config || 'true' }}
   RELEASE: ${{ github.event.inputs.release || 'true' }}
