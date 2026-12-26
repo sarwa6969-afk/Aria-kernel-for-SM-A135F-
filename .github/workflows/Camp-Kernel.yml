@@ -706,48 +706,23 @@ jobs:
           pt.write_text(text)
           print("Patched SYSCALL clock_gettime in kernel/time/posix-timers.c")
 
-          # 2. Patch vDSO User-Space Reader (arch/arm64/kernel/vdso/) secara aman
-          import glob, re
-          patched_v = 0
-
-          # A. Ekspor uptime_offset_sec ke dalam struct vdso_data (arch/arm64/include/asm/vdso_datapage.h & vdso.c)
-          dp_h = Path("arch/arm64/include/asm/vdso_datapage.h")
-          vdso_c = Path("arch/arm64/kernel/vdso.c")
-          vget_c = Path("arch/arm64/kernel/vdso/vgettimeofday.c")
-
-          if dp_h.exists() and vdso_c.exists() and vget_c.exists():
-              dptext = dp_h.read_text()
-              vctext = vdso_c.read_text()
-              vgtext = vget_c.read_text()
-
-              if "uptime_offset" not in dptext and "__u32 use_syscall;" in dptext:
-                  # 1. Tambah field uptime_offset di struct vdso_data
-                  dptext = dptext.replace("__u32 use_syscall;", "__u32 use_syscall;\n\t__s64 uptime_offset;", 1)
-                  dp_h.write_text(dptext)
-
-                  # 2. Salin uptime_offset_sec ke vdso_data->uptime_offset saat update_vsyscall
-                  vctext = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vctext
-                  vctext = vctext.replace(
-                      "vdso_data->use_syscall",
-                      "vdso_data->uptime_offset = uptime_offset_sec;\n\tvdso_data->use_syscall",
-                      1
-                  )
-                  vdso_c.write_text(vctext)
-
-                  # 3. Tambahkan vdso->uptime_offset saat CLOCK_BOOTTIME dibaca di vgettimeofday.c
-                  vgtext = re.sub(
-                      r"(case\s+CLOCK_BOOTTIME\s*:.*?ts->tv_sec\s*\+=\s*)([^;]+)(;)",
-                      r"\1\2 + (vdso->uptime_offset > 0 ? vdso->uptime_offset : 0)\3",
-                      vgtext, count=1, flags=re.DOTALL
-                  )
-                  vget_c.write_text(vgtext)
-                  patched_v += 1
-                  print("[+] Successfully patched ARM64 vDSO datapage & vgettimeofday.c!")
-
-          # B. Cetak diagnostik jika struktur vDSO berbeda
-          if patched_v == 0:
-              print("Info: ARM64 vDSO files found:", glob.glob("arch/arm64/kernel/vdso*/*") + glob.glob("arch/arm64/include/asm/*vdso*"))
-              PY
+          vsys = Path("kernel/time/vsyscall.c")
+          vt = vsys.read_text()
+          if "extern s64 uptime_offset_sec;" not in vt:
+              vt = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vt
+          vdso_pattern = re.compile(
+              r"(case\s+CLOCK_BOOTTIME\s*:.*?vdso_ts->sec\s*\+=\s*[^;]+;)",
+              re.DOTALL
+          )
+          vt, vcount = vdso_pattern.subn(
+              r"\1\n\t\tif (uptime_offset_sec > 0)\n\t\t\tvdso_ts->sec += uptime_offset_sec;",
+              vt,
+              count=1
+          )
+          assert vcount > 0, "CLOCK_BOOTTIME target lines not found in kernel/time/vsyscall.c"
+          vsys.write_text(vt)
+          print("Successfully patched basetime[CLOCK_BOOTTIME] in kernel/time/vsyscall.c")
+          PY
 
       - name: Backport path_umount (KernelSU official guide, "Umount modules")
         if: ${{ matrix.variant == 'root' }}
