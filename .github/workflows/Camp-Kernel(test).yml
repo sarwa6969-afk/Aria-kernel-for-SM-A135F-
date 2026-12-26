@@ -64,7 +64,12 @@ on:
         options: ['true', 'false']
         default: 'false'
       nomount_enable:
-        description: 'NoMount built-in VFS metamodule support (maxsteeel/nomount, CONFIG_NOMOUNT=y)'
+        description: 'NoMount-Suite built-in engine (Bouteillepleine hookless, CONFIG_NOMOUNT=y)'
+        type: choice
+        options: ['true', 'false']
+        default: 'true'
+      uptime_spoof:
+        description: 'Keep uptime spoof (/proc/uptime write + compat CLOCK_BOOTTIME offset)'
         type: choice
         options: ['true', 'false']
         default: 'true'
@@ -153,8 +158,9 @@ env:
   KSU_HOSTSREDIRECT: ${{ github.event.inputs.ksu_hostsredirect || 'true' }}
   KSU_FULL_UID_CHECKS: ${{ github.event.inputs.ksu_full_uid_checks || 'false' }}
   NOMOUNT_ENABLE: ${{ github.event.inputs.nomount_enable || 'true' }}
-  NOMOUNT_REPO: maxsteeel/nomount
-  NOMOUNT_REF: master
+  NOMOUNT_REPO: Bouteillepleine/NoMount-Suite
+  NOMOUNT_REF: v1.3.222
+  UPTIME_SPOOF: ${{ github.event.inputs.uptime_spoof || 'true' }}
   CPU_GOVERNOR: ${{ github.event.inputs.cpu_governor || 'schedutil' }}
   PHYSWIZZ_CONFIG: ${{ github.event.inputs.physwizz_config || 'true' }}
   RELEASE: ${{ github.event.inputs.release || 'true' }}
@@ -499,41 +505,66 @@ jobs:
             echo "- fixups: \`$(basename "$VFS_FIX")\`, \`$(basename "$SHOW_OPTS_FIX")\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Add NoMount built-in VFS metamodule support (maxsteeel/nomount)
+      - name: Add NoMount-Suite built-in engine (Bouteillepleine hookless, CONFIG_NOMOUNT)
         id: nomount
         if: ${{ env.NOMOUNT_ENABLE == 'true' }}
         run: |
           set -euo pipefail
-          rm -rf NoMount
-          git clone --single-branch --branch "${NOMOUNT_REF}" "https://github.com/${NOMOUNT_REPO}.git" NoMount || {
-            rm -rf NoMount
-            git clone "https://github.com/${NOMOUNT_REPO}.git" NoMount
-            git -C NoMount checkout --force "${NOMOUNT_REF}"
+          # drop any old built-in NoMount (maxsteeel/nomount) wiring first
+          rm -f fs/nomount
+          sed -i '\|source "fs/nomount/Kconfig"|d' fs/Kconfig
+          sed -i '\|obj-$(CONFIG_NOMOUNT) += nomount/|d' fs/Makefile
+
+          rm -rf /tmp/nomount-suite
+          git clone --single-branch --branch "${NOMOUNT_REF}" "https://github.com/${NOMOUNT_REPO}.git" /tmp/nomount-suite || {
+            rm -rf /tmp/nomount-suite
+            git clone "https://github.com/${NOMOUNT_REPO}.git" /tmp/nomount-suite
+            git -C /tmp/nomount-suite checkout --force "${NOMOUNT_REF}"
           }
-          NM_SHA="$(git -C NoMount rev-parse HEAD)"
-          NM_SHORT="$(git -C NoMount rev-parse --short=12 HEAD)"
+          NMS=/tmp/nomount-suite/hookless
+          test -f "$NMS/src/nomount.c"
+          test -f "$NMS/src/nomount.h"
 
-          ln -sfn ../NoMount/kernel/src fs/nomount
-          grep -q 'nomount/' fs/Makefile || printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> fs/Makefile
-          if ! grep -q 'source "fs/nomount/Kconfig"' fs/Kconfig; then
-            awk '
-              /^endmenu/ { last_match = NR }
-              { lines[NR] = $0 }
-              END {
-                for (i = 1; i <= NR; i++) {
-                  if (i == last_match) print "source \"fs/nomount/Kconfig\""
-                  print lines[i]
-                }
-              }
-            ' fs/Kconfig > fs/Kconfig.tmp && mv fs/Kconfig.tmp fs/Kconfig
-          fi
+          NM_SHA="$(git -C /tmp/nomount-suite rev-parse HEAD)"
+          NM_SHORT="$(git -C /tmp/nomount-suite rev-parse --short=12 HEAD)"
+          NM_ENGINE="$(grep -E '^#define NM_MODULE_VERSION' "$NMS/src/nomount.h" | awk '{print $3}' | tr -d '"')"
+          echo "NoMount-Suite engine: ${NM_ENGINE} (${NM_SHORT})"
 
-          test -L fs/nomount && test -f fs/nomount/Kconfig && test -f fs/nomount/nomount.c
+          cp "$NMS/src/nomount.c" "$NMS/src/nomount.h" fs/
+
+          # Integration hooks: fs/Kconfig, fs/Makefile, fs/proc/task_mmu.c, fs/xattr.c
+          # fuzz 1: the task_mmu.c hunk sits next to the SuSFS show_map_vma() block
+          patch -p1 -F1 --forward --no-backup-if-mismatch < "$NMS/patches/nomount_kernel_integration.patch" || true
+          # FIONREAD / FIOQSIZE / SEEK_END lock hooks (4.9 - 5.4 variant)
+          patch -p1 -F1 --forward --no-backup-if-mismatch < "$NMS/patches/nomount_fionread_file_ioctl.patch" || true
+
+          # a fuzzed hunk can silently half-apply: every hook must be present
+          grep -q 'config NOMOUNT' fs/Kconfig
+          grep -q 'CONFIG_NOMOUNT' fs/Makefile
+          grep -q 'vfs_map_meta_override' fs/proc/task_mmu.c
+          grep -q 'nm_inode_hidden_from_caller' fs/xattr.c
+          grep -q 'nm_fionread_isize' fs/ioctl.c
+          grep -q 'nm_fioqsize_bytes' fs/ioctl.c
+          grep -q 'nm_lock_eof' fs/locks.c
+          rm -f fs/*.rej fs/proc/*.rej
+
           echo "short=${NM_SHORT}" >> "$GITHUB_OUTPUT"
+          echo "engine=${NM_ENGINE}" >> "$GITHUB_OUTPUT"
           {
-            echo "### NoMount"
-            echo "- \`${NOMOUNT_REPO}\` @ \`${NOMOUNT_REF}\` ([\`${NM_SHORT}\`](https://github.com/${NOMOUNT_REPO}/commit/${NM_SHA}))"
+            echo "### NoMount-Suite (built-in engine)"
+            echo "- \`${NOMOUNT_REPO}\` @ \`${NOMOUNT_REF}\` (\`${NM_SHORT}\`)"
+            echo "- Prism engine \`${NM_ENGINE}\` - pairs with the 00_NoMount-Module metamodule"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Apply uptime spoof (/proc/uptime + compat CLOCK_BOOTTIME)
+        if: ${{ env.UPTIME_SPOOF == 'true' }}
+        run: |
+          set -euo pipefail
+          git apply -C1 --verbose "$ARIA_CI/.github/aria/uptime-spoof.diff" || \
+            patch -p1 -F1 --forward --no-backup-if-mismatch < "$ARIA_CI/.github/aria/uptime-spoof.diff"
+          grep -q 'uptime_offset_sec' fs/proc/uptime.c
+          grep -q 'uptime_offset_sec' kernel/time/posix-timers.c
+          rm -f fs/proc/*.rej kernel/time/*.rej
 
       - name: Backport path_umount (KernelSU official guide, "Umount modules")
         if: ${{ matrix.variant == 'root' }}
@@ -1016,8 +1047,10 @@ jobs:
             [ "$KSU_SYMS" -eq 0 ] || { echo "::error::Unexpected ksu_* symbols found in Non-Root build"; exit 1; }
           fi
           if [ "$NOMOUNT_ENABLE" = "true" ]; then
-            echo "nomount symbols in System.map: $(grep -c ' nomount' "$OUT/System.map" || true)"
-            grep -q ' nomount' "$OUT/System.map" || { echo "::error::NoMount symbols missing in System.map"; exit 1; }
+            for nmsym in vfs_map_meta_override nm_inode_hidden_from_caller nm_fionread_isize nm_lock_eof nm_fioqsize_bytes; do
+              grep -q " ${nmsym}$" "$OUT/System.map" || { echo "::error::NoMount-Suite symbol missing in System.map: ${nmsym}"; exit 1; }
+            done
+            echo "NoMount-Suite symbols in System.map: OK"
           fi
 
       - name: Make dtb.img
