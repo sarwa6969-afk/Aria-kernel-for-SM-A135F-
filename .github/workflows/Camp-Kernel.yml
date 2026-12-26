@@ -577,15 +577,148 @@ jobs:
             echo "- Prism engine \`${NM_ENGINE}\` - pairs with the 00_NoMount-Module metamodule"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Apply uptime spoof (/proc/uptime + compat CLOCK_BOOTTIME)
+      - name: Apply Uptime Spoof (/proc/uptime write support)
         if: ${{ env.UPTIME_SPOOF == 'true' }}
         run: |
-          set -euo pipefail
-          git apply -C1 --verbose "$ARIA_CI/.github/aria/uptime-spoof.diff" || \
-            patch -p1 -F1 --forward --no-backup-if-mismatch < "$ARIA_CI/.github/aria/uptime-spoof.diff"
-          grep -q 'uptime_offset_sec' fs/proc/uptime.c
-          grep -q 'uptime_offset_sec' kernel/time/posix-timers.c
-          rm -f fs/proc/*.rej kernel/time/*.rej
+          cat > fs/proc/uptime.c <<'EOF'
+          // SPDX-License-Identifier: GPL-2.0
+          #include <linux/fs.h>
+          #include <linux/init.h>
+          #include <linux/proc_fs.h>
+          #include <linux/sched.h>
+          #include <linux/seq_file.h>
+          #include <linux/time.h>
+          #include <linux/kernel_stat.h>
+          #include <linux/uaccess.h>
+          #include <linux/slab.h>
+          #include <linux/export.h>
+
+          s64 uptime_offset_sec = 0;
+          EXPORT_SYMBOL(uptime_offset_sec);
+
+          static int uptime_proc_show(struct seq_file *m, void *v)
+          {
+          	struct timespec64 uptime;
+          	struct timespec64 idle;
+          	u64 nsec;
+          	u32 rem;
+          	s64 spoofed_sec;
+          	int i;
+
+          	nsec = 0;
+          	for_each_possible_cpu(i)
+          		nsec += (__force u64) kcpustat_cpu(i).cpustat[CPUTIME_IDLE];
+
+          	ktime_get_boottime_ts64(&uptime);
+          	idle.tv_sec = div_u64_rem(nsec, NSEC_PER_SEC, &rem);
+          	idle.tv_nsec = rem;
+
+          	spoofed_sec = (s64)uptime.tv_sec + uptime_offset_sec;
+          	if (spoofed_sec < 0)
+          		spoofed_sec = 0;
+
+          	seq_printf(m, "%lu.%02lu %lu.%02lu\n",
+          			(unsigned long) spoofed_sec,
+          			(uptime.tv_nsec / (NSEC_PER_SEC / 100)),
+          			(unsigned long) idle.tv_sec,
+          			(idle.tv_nsec / (NSEC_PER_SEC / 100)));
+          	return 0;
+          }
+
+          static int uptime_proc_open(struct inode *inode, struct file *file)
+          {
+          	return single_open(file, uptime_proc_show, NULL);
+          }
+
+          static ssize_t uptime_proc_write(struct file *file, const char __user *buffer,
+          				 size_t count, loff_t *ppos)
+          {
+          	char *kbuf;
+          	s64 target_sec;
+          	struct timespec64 uptime;
+          	int ret;
+
+          	if (count == 0 || count > 64)
+          		return -EINVAL;
+
+          	kbuf = kzalloc(count + 1, GFP_KERNEL);
+          	if (!kbuf)
+          		return -ENOMEM;
+
+          	if (copy_from_user(kbuf, buffer, count)) {
+          		kfree(kbuf);
+          		return -EFAULT;
+          	}
+
+          	ret = kstrtos64(strim(kbuf), 10, &target_sec);
+          	kfree(kbuf);
+
+          	if (ret < 0 || target_sec < 0)
+          		return -EINVAL;
+
+          	ktime_get_boottime_ts64(&uptime);
+          	uptime_offset_sec = target_sec - (s64)uptime.tv_sec;
+
+          	return count;
+          }
+
+          static const struct file_operations uptime_proc_fops = {
+          	.open		= uptime_proc_open,
+          	.read		= seq_read,
+          	.write		= uptime_proc_write,
+          	.llseek		= seq_lseek,
+          	.release	= single_release,
+          };
+
+          static int __init proc_uptime_init(void)
+          {
+          	proc_create("uptime", 0644, NULL, &uptime_proc_fops);
+          	return 0;
+          }
+          fs_initcall(proc_uptime_init);
+          EOF
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          pt = Path("kernel/time/posix-timers.c")
+          text = pt.read_text()
+
+          inc_anchor = '#include "posix-timers.h"'
+          assert inc_anchor in text, "posix-timers.h not found"
+          if "extern s64 uptime_offset_sec;" not in text:
+              text = text.replace(inc_anchor, inc_anchor + "\n\nextern s64 uptime_offset_sec;", 1)
+
+          sys_anchor = "error = kc->clock_get(which_clock, &kernel_tp);"
+          sys_patch = """error = kc->clock_get(which_clock, &kernel_tp);
+          \tif (!error && which_clock == CLOCK_BOOTTIME && uptime_offset_sec > 0)
+          \t\tkernel_tp.tv_sec += uptime_offset_sec;"""
+          assert sys_anchor in text, "SYSCALL clock_gettime anchor not found"
+          text = text.replace(sys_anchor, sys_patch, 1)
+
+          compat_anchor = "err = kc->clock_get(which_clock, &ts);"
+          compat_patch = """err = kc->clock_get(which_clock, &ts);
+          \tif (!err && which_clock == CLOCK_BOOTTIME && uptime_offset_sec > 0)
+          \t\tts.tv_sec += uptime_offset_sec;"""
+          if compat_anchor in text:
+              text = text.replace(compat_anchor, compat_patch, 1)
+
+          pt.write_text(text)
+          print("Patched SYSCALL clock_gettime in kernel/time/posix-timers.c")
+
+          # 2. Patch Generic vDSO base[CLOCK_BOOTTIME] di kernel/time/vsyscall.c
+          vt = Path("kernel/time/vsyscall.c")
+          vt_text = vt.read_text()
+          if "extern s64 uptime_offset_sec;" not in vt_text:
+              vt_text = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vt_text
+
+          target = "vdso_ts[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME].sec = ts->tv_sec;"
+          replacement = "vdso_ts[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME].sec = ts->tv_sec + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);"
+          assert target in vt_text, "CLOCK_BOOTTIME target lines not found in kernel/time/vsyscall.c"
+          vt_text = vt_text.replace(target, replacement, 1)
+          vt.write_text(vt_text)
+          print("Successfully patched basetime[CLOCK_BOOTTIME] in kernel/time/vsyscall.c")
+          PY
 
       - name: Backport path_umount (KernelSU official guide, "Umount modules")
         if: ${{ matrix.variant == 'root' }}
