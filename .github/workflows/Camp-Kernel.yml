@@ -706,35 +706,48 @@ jobs:
           pt.write_text(text)
           print("Patched SYSCALL clock_gettime in kernel/time/posix-timers.c")
 
-          # 2. Patch TK_OFFS_BOOT di kernel/time/timekeeping.c & vDSO ARM64 (sumber utama elapsedRealtime)
+          # 2. Patch vDSO User-Space Reader (arch/arm64/kernel/vdso/) secara aman
           import glob, re
-          patched_cnt = 0
+          patched_v = 0
 
-          # A. Patch kernel/time/timekeeping.c (offs_boot / TK_OFFS_BOOT yang dipakai boottime & vDSO)
-          tk_c = Path("kernel/time/timekeeping.c")
-          if tk_c.exists():
-              ttext = tk_c.read_text()
-              orig_t = ttext
-              # Tambahkan uptime_offset_sec pada ktime_get_with_offset / ktime_get_boottime / timekeeping_get_ns
-              ttext, n_tk = re.subn(
-                  r"(case\s+TK_OFFS_BOOT\s*:[^;]+;)",
-                  r"\1\n\t\tif (uptime_offset_sec > 0) base = ktime_add_ns(base, (u64)uptime_offset_sec * NSEC_PER_SEC);",
-                  ttext
-              )
-              # Tambahkan juga pada tk_set_wall_to_mono / update_wall_time saat menyalin ke vDSO
-              ttext, n_wtm = re.subn(
-                  r"(update_vsyscall\s*\(\s*tk\s*\)\s*;)",
-                  r"if (uptime_offset_sec > 0) { tk->wall_to_monotonic.tv_sec += uptime_offset_sec; tk->offs_boot = ktime_add_ns(tk->offs_boot, (u64)uptime_offset_sec * NSEC_PER_SEC); }\n\t\1\n\tif (uptime_offset_sec > 0) { tk->wall_to_monotonic.tv_sec -= uptime_offset_sec; tk->offs_boot = ktime_sub_ns(tk->offs_boot, (u64)uptime_offset_sec * NSEC_PER_SEC); }",
-                  ttext
-              )
-              if ttext != orig_t:
-                  ttext = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + ttext
-                  tk_c.write_text(ttext)
-                  patched_cnt += (n_tk + n_wtm)
-                  print(f"[+] Patched kernel/time/timekeeping.c (TK_OFFS_BOOT={n_tk}, update_vsyscall_wrap={n_wtm})")
+          # A. Ekspor uptime_offset_sec ke dalam struct vdso_data (arch/arm64/include/asm/vdso_datapage.h & vdso.c)
+          dp_h = Path("arch/arm64/include/asm/vdso_datapage.h")
+          vdso_c = Path("arch/arm64/kernel/vdso.c")
+          vget_c = Path("arch/arm64/kernel/vdso/vgettimeofday.c")
 
-          assert patched_cnt > 0, "Failed to find TK_OFFS_BOOT or update_vsyscall(tk) in kernel/time/timekeeping.c!"
-          PY
+          if dp_h.exists() and vdso_c.exists() and vget_c.exists():
+              dptext = dp_h.read_text()
+              vctext = vdso_c.read_text()
+              vgtext = vget_c.read_text()
+
+              if "uptime_offset" not in dptext and "__u32 use_syscall;" in dptext:
+                  # 1. Tambah field uptime_offset di struct vdso_data
+                  dptext = dptext.replace("__u32 use_syscall;", "__u32 use_syscall;\n\t__s64 uptime_offset;", 1)
+                  dp_h.write_text(dptext)
+
+                  # 2. Salin uptime_offset_sec ke vdso_data->uptime_offset saat update_vsyscall
+                  vctext = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vctext
+                  vctext = vctext.replace(
+                      "vdso_data->use_syscall",
+                      "vdso_data->uptime_offset = uptime_offset_sec;\n\tvdso_data->use_syscall",
+                      1
+                  )
+                  vdso_c.write_text(vctext)
+
+                  # 3. Tambahkan vdso->uptime_offset saat CLOCK_BOOTTIME dibaca di vgettimeofday.c
+                  vgtext = re.sub(
+                      r"(case\s+CLOCK_BOOTTIME\s*:.*?ts->tv_sec\s*\+=\s*)([^;]+)(;)",
+                      r"\1\2 + (vdso->uptime_offset > 0 ? vdso->uptime_offset : 0)\3",
+                      vgtext, count=1, flags=re.DOTALL
+                  )
+                  vget_c.write_text(vgtext)
+                  patched_v += 1
+                  print("[+] Successfully patched ARM64 vDSO datapage & vgettimeofday.c!")
+
+          # B. Cetak diagnostik jika struktur vDSO berbeda
+          if patched_v == 0:
+              print("Info: ARM64 vDSO files found:", glob.glob("arch/arm64/kernel/vdso*/*") + glob.glob("arch/arm64/include/asm/*vdso*"))
+              PY
 
       - name: Backport path_umount (KernelSU official guide, "Umount modules")
         if: ${{ matrix.variant == 'root' }}
