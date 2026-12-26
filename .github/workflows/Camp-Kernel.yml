@@ -736,16 +736,31 @@ jobs:
               vtext = vdso_arm64.read_text()
               if "extern s64 uptime_offset_sec;" not in vtext:
                   vtext = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vtext
-              vtext = vtext.replace(
-                  "vdso_data->xtime_clock_sec\t= tk->xtime_sec;",
-                  "vdso_data->xtime_clock_sec\t= tk->xtime_sec + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);"
+              vtext, n1 = re.subn(
+                  r"(vdso_data->xtime_clock_sec\s*=\s*tk->xtime_sec\s*;)",
+                  r"vdso_data->xtime_clock_sec = tk->xtime_sec + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);",
+                  vtext, count=1
               )
-              vtext = vtext.replace(
-                  "vdso_data->wtm_clock_sec\t= tk->wall_to_monotonic.tv_sec;",
-                  "vdso_data->wtm_clock_sec\t= tk->wall_to_monotonic.tv_sec - (uptime_offset_sec > 0 ? uptime_offset_sec : 0);"
+              vtext, n2 = re.subn(
+                  r"(vdso_data->wtm_clock_sec\s*=\s*tk->wall_to_monotonic\.tv_sec\s*;)",
+                  r"vdso_data->wtm_clock_sec = tk->wall_to_monotonic.tv_sec - (uptime_offset_sec > 0 ? uptime_offset_sec : 0);",
+                  vtext, count=1
               )
               vdso_arm64.write_text(vtext)
-              print("Successfully patched arch/arm64/kernel/vdso.c")
+              print(f"Patched arch/arm64/kernel/vdso.c (xtime={n1}, wtm={n2})")
+
+          tk_file = Path("kernel/time/timekeeping.c")
+          if tk_file.exists():
+              tk_text = tk_file.read_text()
+              if "extern s64 uptime_offset_sec;" not in tk_text:
+                  tk_text = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + tk_text
+              tk_text, n_tk = re.subn(
+                  r"(void\s+ktime_get_boottime_ts64\s*\(\s*struct\s+timespec64\s*\*\s*ts\s*\)\s*\{[^}]*?)(return\s*;|\})",
+                  r"\1if (uptime_offset_sec > 0) ts->tv_sec += uptime_offset_sec;\n\2",
+                  tk_text, count=1, flags=re.DOTALL
+              )
+              tk_file.write_text(tk_text)
+              print(f"Patched kernel/time/timekeeping.c (boottime={n_tk})")
           PY
 
       - name: Backport path_umount (KernelSU official guide, "Umount modules")
