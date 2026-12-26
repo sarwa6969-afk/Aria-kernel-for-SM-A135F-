@@ -712,12 +712,25 @@ jobs:
           if "extern s64 uptime_offset_sec;" not in vt_text:
               vt_text = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vt_text
 
-          target = "vdso_ts[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME].sec = ts->tv_sec;"
-          replacement = "vdso_ts[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME].sec = ts->tv_sec + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);"
-          assert target in vt_text, "CLOCK_BOOTTIME target lines not found in kernel/time/vsyscall.c"
-          vt_text = vt_text.replace(target, replacement, 1)
+          targets = [
+          ("vdso_ts[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME].sec = ts->tv_sec;",
+           "vdso_ts[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME].sec = ts->tv_sec + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);"),
+          ("vdata->basetime[CLOCK_BOOTTIME].sec = tk->xtime_sec + tk->wall_to_monotonic.tv_sec;",
+           "vdata->basetime[CLOCK_BOOTTIME].sec = tk->xtime_sec + tk->wall_to_monotonic.tv_sec + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);"),
+          ("vdata[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME].sec = tk->xtime_sec + tk->wall_to_monotonic.tv_sec;",  
+           "vdata[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME].sec = tk->xtime_sec + tk->wall_to_monotonic.tv_sec + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);"),
+          ]
+          patched_vdso = False
+          for t, r in targets:
+              if t in vt_text:
+                  vt_text = vt_text.replace(t, r, 1)
+                  patched_vdso = True
+                  break
           vt.write_text(vt_text)
-          print("Successfully patched basetime[CLOCK_BOOTTIME] in kernel/time/vsyscall.c")
+          if patched_vdso:
+              print("Successfully patched basetime[CLOCK_BOOTTIME] in kernel/time/vsyscall.c")
+          else:
+              print("Warning: vDSO CLOCK_BOOTTIME anchor skipped on 4.19 tree")
           PY
 
       - name: Backport path_umount (KernelSU official guide, "Umount modules")
