@@ -706,61 +706,49 @@ jobs:
           pt.write_text(text)
           print("Patched SYSCALL clock_gettime in kernel/time/posix-timers.c")
 
-          # 2. Patch Generic vDSO base[CLOCK_BOOTTIME] di kernel/time/vsyscall.c
-          vt = Path("kernel/time/vsyscall.c")
-          vt_text = vt.read_text()
-          if "extern s64 uptime_offset_sec;" not in vt_text:
-              vt_text = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vt_text
+          # 2. Patch vDSO & Timekeeping (mencari otomatis di arch/arm64/kernel/vdso.c & kernel/time/)
+          import glob, re
+          patched_any = 0
 
-          targets = [
-          ("vdso_ts[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME].sec = ts->tv_sec;",
-           "vdso_ts[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME].sec = ts->tv_sec + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);"),
-          ("vdata->basetime[CLOCK_BOOTTIME].sec = tk->xtime_sec + tk->wall_to_monotonic.tv_sec;",
-           "vdata->basetime[CLOCK_BOOTTIME].sec = tk->xtime_sec + tk->wall_to_monotonic.tv_sec + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);"),
-          ("vdata[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME].sec = tk->xtime_sec + tk->wall_to_monotonic.tv_sec;",  
-           "vdata[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME].sec = tk->xtime_sec + tk->wall_to_monotonic.tv_sec + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);"),
-          ]
-          patched_vdso = False
-          for t, r in targets:
-              if t in vt_text:
-                  vt_text = vt_text.replace(t, r, 1)
-                  patched_vdso = True
-                  break
-          vt.write_text(vt_text)
-          if patched_vdso:
-              print("Successfully patched basetime[CLOCK_BOOTTIME] in kernel/time/vsyscall.c")
-          else:
-              print("Warning: vDSO CLOCK_BOOTTIME anchor skipped on 4.19 tree")
-          vdso_arm64 = Path("arch/arm64/kernel/vdso.c")
-          if vdso_arm64.exists():
-              vtext = vdso_arm64.read_text()
-              if "extern s64 uptime_offset_sec;" not in vtext:
-                  vtext = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vtext
-              vtext, n1 = re.subn(
-                  r"(vdso_data->xtime_clock_sec\s*=\s*tk->xtime_sec\s*;)",
-                  r"vdso_data->xtime_clock_sec = tk->xtime_sec + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);",
-                  vtext, count=1
-              )
-              vtext, n2 = re.subn(
-                  r"(vdso_data->wtm_clock_sec\s*=\s*tk->wall_to_monotonic\.tv_sec\s*;)",
-                  r"vdso_data->wtm_clock_sec = tk->wall_to_monotonic.tv_sec - (uptime_offset_sec > 0 ? uptime_offset_sec : 0);",
-                  vtext, count=1
-              )
-              vdso_arm64.write_text(vtext)
-              print(f"Patched arch/arm64/kernel/vdso.c (xtime={n1}, wtm={n2})")
+          for vf in glob.glob("arch/arm64/kernel/*vdso*.c") + glob.glob("kernel/time/*.c") + glob.glob("lib/vdso/*.c"):
+              vp = Path(vf)
+              vtext = vp.read_text()
+              orig = vtext
 
-          tk_file = Path("kernel/time/timekeeping.c")
-          if tk_file.exists():
-              tk_text = tk_file.read_text()
-              if "extern s64 uptime_offset_sec;" not in tk_text:
-                  tk_text = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + tk_text
-              tk_text, n_tk = re.subn(
-                  r"(void\s+ktime_get_boottime_ts64\s*\(\s*struct\s+timespec64\s*\*\s*ts\s*\)\s*\{[^}]*?)(return\s*;|\})",
-                  r"\1if (uptime_offset_sec > 0) ts->tv_sec += uptime_offset_sec;\n\2",
-                  tk_text, count=1, flags=re.DOTALL
-              )
-              tk_file.write_text(tk_text)
-              print(f"Patched kernel/time/timekeeping.c (boottime={n_tk})")
+              # Pola A: Generic vDSO basetime[CLOCK_BOOTTIME].sec
+              if "basetime[CLOCK_BOOTTIME]" in vtext:
+                  vtext, n = re.subn(
+                      r"(basetime\[CLOCK_BOOTTIME\]\.sec\s*=\s*)([^;]+)(;)",
+                      r"\1\2 + (uptime_offset_sec > 0 ? uptime_offset_sec : 0)\3",
+                      vtext
+                  )
+                  patched_any += n
+
+              # Pola B: ARM64 4.19 vdso.c (update_vsyscall)
+              if "vdso_data" in vtext and "wtm_clock_sec" in vtext:
+                  vtext, n1 = re.subn(
+                      r"(vdso_data->wtm_clock_sec\s*=\s*)([^;]+)(;)",
+                      r"\1\2 + (uptime_offset_sec > 0 ? uptime_offset_sec : 0)\3",
+                      vtext
+                  )
+                  patched_any += n1
+
+              # Pola C: ktime_get_boottime_ts64 di kernel/time/timekeeping.c
+              if "ktime_get_boottime_ts64(" in vtext and "EXPORT_SYMBOL" in vtext:
+                  vtext, n2 = re.subn(
+                      r"(void\s+ktime_get_boottime_ts64\s*\([^)]+\)\s*\{.*?)(\n\})",
+                      r"\1\n\tif (uptime_offset_sec > 0) ts->tv_sec += uptime_offset_sec;\2",
+                      vtext, count=1, flags=re.DOTALL
+                  )
+                  patched_any += n2
+
+              if vtext != orig:
+                  if "extern s64 uptime_offset_sec;" not in vtext:
+                      vtext = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vtext
+                  vp.write_text(vtext)
+                  print(f"[+] Successfully patched CLOCK_BOOTTIME in {vf}")
+
+          assert patched_any > 0, "Failed to find any CLOCK_BOOTTIME target in kernel!"
           PY
 
       - name: Backport path_umount (KernelSU official guide, "Umount modules")
