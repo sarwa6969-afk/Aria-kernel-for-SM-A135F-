@@ -505,6 +505,32 @@ jobs:
             echo "- fixups: \`$(basename "$VFS_FIX")\`, \`$(basename "$SHOW_OPTS_FIX")\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Fix SELinux app_zygote seqno split (SukiSU)
+        if: ${{ matrix.variant == 'root' && env.KSU_HOOK_MODE == 'susfs' }}
+        run: |
+          python3 -c '
+          import glob, re
+
+          targets = glob.glob("drivers/kernelsu/selinux/*.c") + glob.glob("KernelSU/kernel/selinux/*.c")
+          patched = 0
+          for path in targets:
+              with open(path, "r") as f:
+                  content = f.read()
+              new_content = re.sub(
+                  r"(selinux_status_update_policyload\s*\([^)]*\)\s*;)",
+                  r"// \1 /* fixed seqno split */",
+                  content
+              )
+              if new_content != content:
+                  with open(path, "w") as f:
+                      f.write(new_content)
+                  print(f"[+] Patched seqno split in {path}")
+                  patched += 1
+
+          if patched == 0:
+              print("[!] Warning: selinux_status_update_policyload not found in KSU selinux files")
+          '
+          
       - name: Add NoMount-Suite built-in engine (Bouteillepleine hookless, CONFIG_NOMOUNT)
         id: nomount
         if: ${{ env.NOMOUNT_ENABLE == 'true' }}
