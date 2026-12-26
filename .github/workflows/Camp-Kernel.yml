@@ -68,11 +68,6 @@ on:
         type: choice
         options: ['true', 'false']
         default: 'true'
-      uptime_spoof:
-        description: 'Keep uptime spoof (/proc/uptime write + compat CLOCK_BOOTTIME offset)'
-        type: choice
-        options: ['true', 'false']
-        default: 'true'
       cpu_governor:
         description: 'Default CPU governor (all governors are built in, switch any time at runtime)'
         type: choice
@@ -160,7 +155,7 @@ env:
   NOMOUNT_ENABLE: ${{ github.event.inputs.nomount_enable || 'true' }}
   NOMOUNT_REPO: Bouteillepleine/NoMount-Suite
   NOMOUNT_REF: v1.3.222
-  UPTIME_SPOOF: ${{ github.event.inputs.uptime_spoof || 'true' }}
+  UPTIME_SPOOF: 'false'
   CPU_GOVERNOR: ${{ github.event.inputs.cpu_governor || 'schedutil' }}
   PHYSWIZZ_CONFIG: ${{ github.event.inputs.physwizz_config || 'true' }}
   RELEASE: ${{ github.event.inputs.release || 'true' }}
