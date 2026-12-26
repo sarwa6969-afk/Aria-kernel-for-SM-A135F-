@@ -706,22 +706,33 @@ jobs:
           pt.write_text(text)
           print("Patched SYSCALL clock_gettime in kernel/time/posix-timers.c")
 
-          vsys = Path("kernel/time/vsyscall.c")
-          vt = vsys.read_text()
-          if "extern s64 uptime_offset_sec;" not in vt:
-              vt = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vt
+          import glob
+          patched_vdso = 0
           vdso_pattern = re.compile(
-              r"(case\s+CLOCK_BOOTTIME\s*:.*?vdso_ts->sec\s*\+=\s*[^;]+;)",
+              r"(case\s+CLOCK_BOOTTIME\s*:.*?(?:vdso_ts|ts)->sec\s*\+=\s*[^;]+;)",
               re.DOTALL
           )
-          vt, vcount = vdso_pattern.subn(
-              r"\1\n\t\tif (uptime_offset_sec > 0)\n\t\t\tvdso_ts->sec += uptime_offset_sec;",
-              vt,
-              count=1
-          )
-          assert vcount > 0, "CLOCK_BOOTTIME target lines not found in kernel/time/vsyscall.c"
-          vsys.write_text(vt)
-          print("Successfully patched basetime[CLOCK_BOOTTIME] in kernel/time/vsyscall.c")
+          for vfile in ["kernel/time/vsyscall.c"] + glob.glob("arch/arm64/kernel/vdso/*.c"):
+              vp = Path(vfile)
+              if not vp.exists():
+                  continue
+              vt = vp.read_text()
+              if "CLOCK_BOOTTIME" in vt:
+                  print(f"=== Found CLOCK_BOOTTIME in {vfile} ===")
+                  for m in re.finditer(r"case\s+CLOCK_BOOTTIME\s*:.*?(?:break|return)", vt, re.DOTALL):
+                      print(m.group(0))
+              vt_new, vcount = vdso_pattern.subn(
+                  r"\1\n\t\tif (uptime_offset_sec > 0)\n\t\t\tvdso_ts->sec += uptime_offset_sec;",
+                  vt,
+                  count=1
+              )
+              if vcount > 0:
+                  if "extern s64 uptime_offset_sec;" not in vt_new:
+                      vt_new = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vt_new
+                  vp.write_text(vt_new)
+                  patched_vdso += vcount
+                  print(f"Successfully patched CLOCK_BOOTTIME in {vfile}")
+          assert patched_vdso > 0, "CLOCK_BOOTTIME target lines not found! Check printed block above."
           PY
 
       - name: Backport path_umount (KernelSU official guide, "Umount modules")
