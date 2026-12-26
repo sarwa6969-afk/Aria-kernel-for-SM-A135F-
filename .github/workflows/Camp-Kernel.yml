@@ -733,8 +733,16 @@ jobs:
           assert vcount > 0, "CLOCK_BOOTTIME target lines not found in kernel/time/vsyscall.c"
           vsys.write_text(vt)
           print(f"Successfully patched CLOCK_BOOTTIME in kernel/time/vsyscall.c ({vcount} hits)")
-          PY
 
+          sys_c = Path("kernel/sys.c")
+          if sys_c.exists():
+              stext = sys_c.read_text()
+              if '"5.10.200"' in stext:
+                  stext = stext.replace('"5.10.200"', 'UTS_RELEASE')
+                  sys_c.write_text(stext)
+                  print("[+] Removed hardcoded 5.10.200 uname spoof in kernel/sys.c")
+          PY
+          
       - name: Backport path_umount (KernelSU official guide, "Umount modules")
         if: ${{ matrix.variant == 'root' }}
         run: |
