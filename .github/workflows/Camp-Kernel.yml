@@ -731,6 +731,21 @@ jobs:
               print("Successfully patched basetime[CLOCK_BOOTTIME] in kernel/time/vsyscall.c")
           else:
               print("Warning: vDSO CLOCK_BOOTTIME anchor skipped on 4.19 tree")
+          vdso_arm64 = Path("arch/arm64/kernel/vdso.c")
+          if vdso_arm64.exists():
+              vtext = vdso_arm64.read_text()
+              if "extern s64 uptime_offset_sec;" not in vtext:
+                  vtext = "#include <linux/types.h>\nextern s64 uptime_offset_sec;\n" + vtext
+              vtext = vtext.replace(
+                  "vdso_data->xtime_clock_sec\t= tk->xtime_sec;",
+                  "vdso_data->xtime_clock_sec\t= tk->xtime_sec + (uptime_offset_sec > 0 ? uptime_offset_sec : 0);"
+              )
+              vtext = vtext.replace(
+                  "vdso_data->wtm_clock_sec\t= tk->wall_to_monotonic.tv_sec;",
+                  "vdso_data->wtm_clock_sec\t= tk->wall_to_monotonic.tv_sec - (uptime_offset_sec > 0 ? uptime_offset_sec : 0);"
+              )
+              vdso_arm64.write_text(vtext)
+              print("Successfully patched arch/arm64/kernel/vdso.c")
           PY
 
       - name: Backport path_umount (KernelSU official guide, "Umount modules")
